@@ -1,0 +1,213 @@
+// QuizForge database schema (MySQL).
+// After editing: `npm run db:push` (quick, dev) or `npm run db:migrate` (creates migration files).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  TEACHER
+  STUDENT
+}
+
+enum ExamStatus {
+  DRAFT
+  PUBLISHED
+  CLOSED
+}
+
+enum ExamMode {
+  QUIZ
+  CONTEST
+}
+
+/// What happens when a student breaks an anti-cheat rule more times than allowed.
+enum ViolationAction {
+  LOG_ONLY
+  LOCK
+  AUTO_SUBMIT
+}
+
+enum QuestionType {
+  MCQ
+  WRITTEN
+  CODE
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  LOCKED
+  SUBMITTED
+}
+
+model User {
+  id           String    @id @default(cuid())
+  name         String    @db.VarChar(100)
+  loginId      String    @unique @db.VarChar(64)
+  email        String?   @db.VarChar(191)
+  role         Role
+  passwordHash String    @db.VarChar(100)
+  createdAt    DateTime  @default(now())
+  exams        Exam[]
+  attempts     Attempt[]
+}
+
+model Exam {
+  id                String          @id @default(cuid())
+  teacherId         String
+  teacher           User            @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  title             String          @db.VarChar(200)
+  description       String?         @db.Text
+  mode              ExamMode        @default(QUIZ)
+  status            ExamStatus      @default(DRAFT)
+  accessCode        String          @unique @db.VarChar(32)
+  durationMinutes   Int             @default(60)
+  startsAt          DateTime?
+  endsAt            DateTime?
+  shuffleQuestions  Boolean         @default(false)
+  shuffleOptions    Boolean         @default(false)
+  showLeaderboard   Boolean         @default(false)
+  // anti-cheat settings
+  requireFullscreen Boolean         @default(true)
+  blockCopyPaste    Boolean         @default(true)
+  detectMultiScreen Boolean         @default(true)
+  recordTimeline    Boolean         @default(true)
+  violationAction   ViolationAction @default(LOCK)
+  maxViolations     Int             @default(0) /// warnings allowed before the action fires
+  resultsPublished  Boolean         @default(false)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  questions         Question[]
+  attempts          Attempt[]
+
+  @@index([teacherId])
+}
+
+model Question {
+  id             String       @id @default(cuid())
+  examId         String
+  exam           Exam         @relation(fields: [examId], references: [id], onDelete: Cascade)
+  order          Int
+  type           QuestionType
+  title          String       @default("") @db.VarChar(200)
+  prompt         String       @db.Text
+  points         Float        @default(1)
+  options        Json /// string[] (MCQ)
+  correctOptions Json /// number[] (MCQ), never sent to students
+  allowMultiple  Boolean      @default(false)
+  languages      Json /// string[] (CODE)
+  starterCode    Json /// { [language]: code } (CODE)
+  timeLimitMs    Int          @default(2000)
+  testCases      TestCase[]
+  answers        Answer[]
+  submissions    Submission[]
+
+  @@index([examId])
+}
+
+model TestCase {
+  id             String   @id @default(cuid())
+  questionId     String
+  question       Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  order          Int
+  input          String   @db.MediumText
+  expectedOutput String   @db.MediumText
+  isSample       Boolean  @default(false)
+
+  @@index([questionId])
+}
+
+model Attempt {
+  id             String         @id @default(cuid())
+  examId         String
+  exam           Exam           @relation(fields: [examId], references: [id], onDelete: Cascade)
+  studentId      String
+  student        User           @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  status         AttemptStatus  @default(IN_PROGRESS)
+  sessionToken   String?        @db.VarChar(64) /// only the newest browser session may continue
+  resumeGranted  Boolean        @default(false) /// teacher allowed re-entry without a violation
+  questionOrder  Json
+  optionOrder    Json
+  startedAt      DateTime       @default(now())
+  deadlineAt     DateTime
+  submittedAt    DateTime?
+  autoSubmitted  Boolean        @default(false)
+  violationCount Int            @default(0)
+  lockedReason   String?        @db.VarChar(255)
+  lastSeenAt     DateTime       @default(now())
+  score          Float          @default(0)
+  maxScore       Float          @default(0)
+  answers        Answer[]
+  events         ProctorEvent[]
+  snapshots      Snapshot[]
+  submissions    Submission[]
+
+  @@unique([examId, studentId])
+  @@index([examId, status])
+}
+
+model Answer {
+  id          String   @id @default(cuid())
+  attemptId   String
+  attempt     Attempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  questionId  String
+  question    Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  value       String   @db.MediumText
+  language    String?  @db.VarChar(20)
+  autoScore   Float?
+  manualScore Float? /// teacher override; wins over autoScore
+  feedback    String?  @db.Text
+  updatedAt   DateTime @updatedAt
+
+  @@unique([attemptId, questionId])
+}
+
+/// Typing timeline: periodic copies of a written/code answer, used for replay.
+model Snapshot {
+  id         String   @id @default(cuid())
+  attemptId  String
+  attempt    Attempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  questionId String   @db.VarChar(30)
+  content    String   @db.MediumText
+  kind       String   @db.VarChar(16) /// edit | paste
+  createdAt  DateTime @default(now())
+
+  @@index([attemptId, questionId, createdAt])
+}
+
+/// Anti-cheat log: tab switches, fullscreen exits, blocked copy/paste, etc.
+model ProctorEvent {
+  id        String   @id @default(cuid())
+  attemptId String
+  attempt   Attempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  type      String   @db.VarChar(32)
+  detail    String?  @db.VarChar(500)
+  counted   Boolean  @default(false) /// true if it counted as a violation
+  createdAt DateTime @default(now())
+
+  @@index([attemptId, createdAt])
+}
+
+/// A judged code submission (all test cases).
+model Submission {
+  id         String   @id @default(cuid())
+  attemptId  String
+  attempt    Attempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  questionId String
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  language   String   @db.VarChar(20)
+  code       String   @db.MediumText
+  verdict    String   @db.VarChar(24)
+  passed     Int
+  total      Int
+  score      Float
+  details    Json
+  createdAt  DateTime @default(now())
+
+  @@index([attemptId, questionId])
+}
